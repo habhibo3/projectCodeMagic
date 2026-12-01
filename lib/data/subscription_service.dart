@@ -70,11 +70,17 @@ class SubscriptionService {
   // -------------------------------------------------------------------------
   // USER SUBSCRIPTION MANAGEMENT
   // -------------------------------------------------------------------------
-  Future<UserSubscription?> getUserSubscription(String userId) async {
+  Future<UserSubscription?> getUserSubscription(
+    String userId, {
+    bool forceServer = false,
+  }) async {
     if (!_isInitialized || _db == null) return null;
 
     try {
-      final doc = await _db!.collection('user_subscriptions').doc(userId).get();
+      final doc = await _db!
+          .collection('user_subscriptions')
+          .doc(userId)
+          .get(forceServer ? const GetOptions(source: Source.server) : null);
       if (!doc.exists) return null;
       return UserSubscription.fromMap(doc.data()!);
     } catch (e) {

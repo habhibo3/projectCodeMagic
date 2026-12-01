@@ -372,7 +372,7 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
 
     // Refresh subscription status quietly without tearing down the UI
     if (hasCompletedPurchases) {
-      await _loadData(silent: true);
+      await _loadData(silent: true, forceServer: true);
     }
   }
 
@@ -560,7 +560,7 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Future<void> _loadData({bool silent = false}) async {
+  Future<void> _loadData({bool silent = false, bool forceServer = false}) async {
     if (!silent && _plans.isEmpty && mounted) {
       setState(() => _isLoading = true);
     }
@@ -568,7 +568,10 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
     final user = FirebaseAuth.instance.currentUser;
     if (user != null) {
       final plans = await _subscriptionService.getPlans();
-      final subscription = await _subscriptionService.getUserSubscription(user.uid);
+      final subscription = await _subscriptionService.getUserSubscription(
+        user.uid,
+        forceServer: forceServer,
+      );
       // Also read the canonical subscriptionLevel from the users collection.
       // This is the source of truth for feature gating. The user_subscriptions
       // record may have an expired endDate (e.g. from a previous Sandbox test)
@@ -578,7 +581,7 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
         final userDoc = await FirebaseFirestore.instance
             .collection('users')
             .doc(user.uid)
-            .get();
+            .get(forceServer ? const GetOptions(source: Source.server) : null);
         canonicalLevel = userDoc.data()?['subscriptionLevel'] as String?;
       } catch (e) {
       }
@@ -587,7 +590,12 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
         setState(() {
           _plans = plans;
           final locallyVerifiedPlanId = _locallyVerifiedApplePlanId;
-          if (locallyVerifiedPlanId != null && subscription == null) {
+          final storedApplePlanIsVerified = locallyVerifiedPlanId != null &&
+              subscription != null &&
+              subscription.isActive &&
+              !subscription.isExpired &&
+              subscription.planId == locallyVerifiedPlanId;
+          if (locallyVerifiedPlanId != null && !storedApplePlanIsVerified) {
             _currentSubscription = UserSubscription(
               userId: user.uid,
               planId: locallyVerifiedPlanId,
