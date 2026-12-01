@@ -189,6 +189,7 @@ async function writeAppleEntitlement({
   const subscriptionRef = db.collection("user_subscriptions").doc(uid);
   const userRef = db.collection("users").doc(uid);
   let transferredFromUids = [];
+  let applied = true;
 
   await db.runTransaction(async (firestoreTransaction) => {
     const owner = await firestoreTransaction.get(ownerRef);
@@ -293,21 +294,28 @@ async function writeAppleEntitlement({
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     }, {merge: true});
 
-    const existingEndDate = existingSubscription.exists ?
-      Date.parse(existingSubscription.get("endDate") || "") : 0;
-    // A delayed event must not overwrite a newer entitlement already applied
-    // for the same account.
-    if (Number.isFinite(existingEndDate) && existingEndDate > expiresAt) {
-      if (Object.keys(pendingPlanFields).length > 0) {
-        firestoreTransaction.set(subscriptionRef, {
-          ...pendingPlanFields,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        }, {merge: true});
-      }
-      if (status === "active") {
-        firestoreTransaction.set(
-            userRef, {subscriptionLevel: "premium"}, {merge: true});
-      }
+    const existingPurchaseDate = existingSubscription.exists ?
+      Date.parse(existingSubscription.get("startDate") || "") : NaN;
+    const incomingPurchaseDate = Number(transaction.purchaseDate);
+    // Compare transaction chronology, not expiration dates. A legitimate
+    // upgrade/downgrade can shorten or retain the current expiry while still
+    // being the newer subscription choice. Expiry ordering alone can silently
+    // discard that plan change. Only ignore an older transaction from this
+    // same Apple subscription chain.
+    if (sameAppleSubscription && Number.isFinite(existingPurchaseDate) &&
+        Number.isFinite(incomingPurchaseDate) &&
+        existingPurchaseDate > incomingPurchaseDate) {
+      applied = false;
+      transferredFromUids = [];
+      console.info("[IAP-Subscription] stale transaction ignored", JSON.stringify({
+        userTag: diagnosticTag(uid),
+        productId: transaction.productId,
+        transactionTag: diagnosticTag(transaction.transactionId),
+        originalTransactionTag: diagnosticTag(
+            transaction.originalTransactionId),
+        existingPurchaseDate,
+        incomingPurchaseDate,
+      }));
       return;
     }
 
@@ -354,6 +362,7 @@ async function writeAppleEntitlement({
   return {
     transferred: transferredFromUids.length > 0,
     transferredFromUids,
+    applied,
   };
 }
 
@@ -427,6 +436,10 @@ exports.verifyAppleSubscription = functions
           transaction,
           allowAccountTransfer: userInitiatedSync,
         });
+        const subscriptionSnapshot = await db.collection("user_subscriptions")
+            .doc(decoded.uid).get();
+        const subscription = subscriptionSnapshot.exists ?
+          subscriptionSnapshot.data() : null;
         if (entitlementResult.transferred) {
           console.info("[IAP-Subscription] ownership transferred", JSON.stringify({
             fromUserTags: entitlementResult.transferredFromUids.map(
@@ -437,16 +450,29 @@ exports.verifyAppleSubscription = functions
                 transaction.originalTransactionId),
           }));
         }
-        console.info("[IAP-Subscription] entitlement activated", JSON.stringify({
+        console.info("[IAP-Subscription] entitlement sync result", JSON.stringify({
           userTag: diagnosticTag(decoded.uid),
           clientAttemptId,
-          productId: transaction.productId,
+          purchasedProductId: transaction.productId,
           transactionTag: diagnosticTag(transaction.transactionId),
           transactionSuffix: diagnosticSuffix(transaction.transactionId),
+          applied: entitlementResult.applied,
+          currentPlanId: subscription && subscription.planId || null,
+          currentStatus: subscription && subscription.status || null,
+          autoRenew: subscription && subscription.autoRenew,
+          pendingPlanId: subscription && subscription.pendingPlanId || null,
         }));
         return res.status(200).json({
           ok: true,
           transferred: entitlementResult.transferred,
+          applied: entitlementResult.applied,
+          subscription: subscription ? {
+            planId: subscription.planId || null,
+            status: subscription.status || null,
+            endDate: subscription.endDate || null,
+            autoRenew: subscription.autoRenew !== false,
+            pendingPlanId: subscription.pendingPlanId || null,
+          } : null,
         });
       } catch (error) {
         console.error("[verifyAppleSubscription]", JSON.stringify({

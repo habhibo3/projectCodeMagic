@@ -261,20 +261,11 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
           }
           if (_handledPurchaseUpdates.contains(transactionKey)) {
             hasCompletedPurchases = true;
-            final verifiedPlanId =
-                AppleSubscriptionService.productToPlan[purchase.productID] ??
-                    'premium';
-            _locallyVerifiedApplePlanId = verifiedPlanId;
+            // The replayed StoreKit product may be an older tier in the same
+            // subscription group. Do not infer the current entitlement from
+            // that transaction; the server record is authoritative.
             if (mounted) {
               setState(() {
-                _canonicalLevel = 'premium';
-                _currentSubscription = UserSubscription(
-                  userId: FirebaseAuth.instance.currentUser?.uid ?? '',
-                  planId: verifiedPlanId,
-                  status: 'active',
-                  startDate: DateTime.now(),
-                  autoRenew: true,
-                );
                 _processingPlanId = null;
                 _isProcessing = false;
                 _isRestoringPurchases = false;
@@ -293,17 +284,24 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
         _pendingAppleVerifications[purchase.productID] = verificationFinished;
         var backendSuccess = false;
         Object? backendVerificationError;
+        AppleSubscriptionVerificationResult? verificationResult;
         try {
           _iapLog(eventAttempt, 'backend verify begin transactionSuffix=${_purchaseIdSuffix(purchase.purchaseID)}');
-          await _appleSubscriptions.verifyAndActivate(
+          final verifiedResult = await _appleSubscriptions.verifyAndActivate(
             purchase.verificationData.serverVerificationData,
             clientAttemptId: eventAttempt,
           );
-          backendSuccess = true;
+          verificationResult = verifiedResult;
+          backendSuccess = verifiedResult.isActive &&
+              verifiedResult.planId != null;
+          if (!backendSuccess) {
+            throw StateError(
+              'Apple verified the transaction, but the server reports no '
+              'active subscription. Restore Purchases to sync the entitlement.',
+            );
+          }
           _handledPurchaseUpdates.add(transactionKey);
-          final verifiedPlanId =
-              AppleSubscriptionService.productToPlan[purchase.productID] ??
-                  'premium';
+          final verifiedPlanId = verifiedResult.planId!;
           _locallyVerifiedApplePlanId = verifiedPlanId;
           if (mounted) {
             setState(() {
@@ -311,9 +309,11 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
               _currentSubscription = UserSubscription(
                 userId: FirebaseAuth.instance.currentUser?.uid ?? '',
                 planId: verifiedPlanId,
-                status: 'active',
+                status: verifiedResult.status ?? 'active',
                 startDate: DateTime.now(),
-                autoRenew: true,
+                endDate: verifiedResult.endDate,
+                autoRenew: verifiedResult.autoRenew,
+                pendingPlanId: verifiedResult.pendingPlanId,
               );
             });
           }
@@ -347,15 +347,47 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
         if (mounted && (wasRequested || isRestore)) {
           final notificationKey = transactionKey;
           if (_purchaseNotificationsShown.add(notificationKey)) {
-            _showMessage(backendSuccess
-                ? (isRestore
-                    ? 'Your App Store subscription was restored.'
-                    : 'Your App Store subscription is active.')
-                : 'Apple returned the purchase, but verification failed: ${backendVerificationError.toString().replaceFirst('Bad state: ', '').replaceFirst('Exception: ', '')}. Your plan has not changed yet.');
+            if (!backendSuccess) {
+              _showMessage(
+                'Apple returned the purchase, but verification failed: '
+                '${backendVerificationError.toString().replaceFirst('Bad state: ', '').replaceFirst('Exception: ', '')}. '
+                'Your plan has not changed yet.',
+              );
+            } else if (isRestore) {
+              _showMessage(
+                'Your App Store subscription was restored: '
+                '${_planDisplayName(verificationResult!.planId!)}.',
+              );
+            } else {
+              final purchasedPlanId =
+                  AppleSubscriptionService.productToPlan[purchase.productID];
+              final currentVerification = verificationResult!;
+              final currentPlanId = currentVerification.planId!;
+              if (currentPlanId == purchasedPlanId) {
+                _showMessage(
+                  '${_planDisplayName(currentPlanId)} is active.',
+                );
+              } else if (purchasedPlanId != null &&
+                  currentVerification.pendingPlanId == purchasedPlanId) {
+                _showMessage(
+                  '${_planDisplayName(purchasedPlanId!)} is scheduled for '
+                  'renewal. ${_planDisplayName(currentPlanId)} remains active '
+                  'until then.',
+                );
+              } else {
+                _showMessage(
+                  'Apple confirmed the transaction, but '
+                  '${_planDisplayName(currentPlanId)} is still the active '
+                  'plan. The app has not switched to '
+                  '${_planDisplayName(purchasedPlanId ?? 'the selected plan')}.',
+                );
+              }
+            }
           }
         }
-        // The entitlement is already verified and applied on the server.
-        // StoreKit queue cleanup must not hold the subscription screen open.
+        // The backend returned the effective entitlement. Apple's selected
+        // tier can differ from the current tier when a change starts at renewal.
+        // StoreKit queue cleanup must not hold the screen open.
         if (wasRequested || isRestore) {
           _purchaseTimeout?.cancel();
           _restoreRequestWindow?.cancel();
@@ -515,10 +547,10 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
 
       // Renewal preference changes arrive through Apple's server notification.
       // Allow it a short window to update Firestore, then refresh this screen.
-      for (var attempt = 0; attempt < 4; attempt++) {
+      for (var attempt = 0; attempt < 8; attempt++) {
         await Future<void>.delayed(const Duration(seconds: 1));
         if (!mounted) return;
-        await _loadData(silent: true);
+        await _loadData(silent: true, forceServer: true);
         final after = _currentSubscription;
         final changed = after?.planId != before?.planId ||
             after?.pendingPlanId != before?.pendingPlanId ||
@@ -532,8 +564,19 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
           '${_planDisplayName(refreshed!.pendingPlanId!)} is scheduled to '
           'start at renewal. Your current plan stays active until then.',
         );
+      } else if (before?.autoRenew != false && refreshed?.autoRenew == false) {
+        final endDate = refreshed?.endDate;
+        _showMessage(endDate == null
+            ? 'Auto-renew is off. Your current plan stays active through its billing period.'
+            : 'Auto-renew is off. Your current plan stays active until '
+                '${endDate.toLocal().toString().split('.').first}.');
       } else if (refreshed != null && refreshed.planId != before?.planId) {
         _showMessage('${_planDisplayName(refreshed.planId)} is now active.');
+      } else if (before?.autoRenew != false && refreshed?.autoRenew != false) {
+        _showMessage(
+          'Apple has not confirmed that auto-renew is off yet. Check Manage / Cancel again; '
+          'your current plan remains active until its billing period ends.',
+        );
       }
     } catch (_) {
       if (mounted) {
@@ -590,12 +633,7 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
         setState(() {
           _plans = plans;
           final locallyVerifiedPlanId = _locallyVerifiedApplePlanId;
-          final storedApplePlanIsVerified = locallyVerifiedPlanId != null &&
-              subscription != null &&
-              subscription.isActive &&
-              !subscription.isExpired &&
-              subscription.planId == locallyVerifiedPlanId;
-          if (locallyVerifiedPlanId != null && !storedApplePlanIsVerified) {
+          if (locallyVerifiedPlanId != null && subscription == null) {
             _currentSubscription = UserSubscription(
               userId: user.uid,
               planId: locallyVerifiedPlanId,
@@ -607,9 +645,10 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
           } else {
             _currentSubscription = subscription;
             _canonicalLevel = canonicalLevel;
-            if (subscription != null &&
-                (subscription.planId == locallyVerifiedPlanId ||
-                    subscription.pendingPlanId == locallyVerifiedPlanId)) {
+            if (subscription != null) {
+              // A server subscription record always wins over an in-memory
+              // purchase fallback, including when Apple has since changed the
+              // active tier or scheduled a different renewal tier.
               _locallyVerifiedApplePlanId = null;
             }
           }
@@ -820,7 +859,7 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
               style: const TextStyle(color: Colors.white70, fontSize: 12),
             ),
           ],
-          if (hasActiveSub && _currentSubscription!.status == 'canceled')
+          if (hasActiveSub && !_currentSubscription!.autoRenew)
             Container(
               margin: const EdgeInsets.only(top: 8),
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -829,7 +868,7 @@ class _SubscriptionUpgradeScreenState extends State<SubscriptionUpgradeScreen> {
                 borderRadius: BorderRadius.circular(4),
               ),
               child: const Text(
-                'Canceled - Will expire at end of billing period',
+                'Canceled — access remains until the billing period ends',
                 style: TextStyle(color: Colors.orange, fontSize: 11),
               ),
             ),

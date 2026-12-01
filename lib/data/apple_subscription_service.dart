@@ -12,6 +12,26 @@ class AppleSubscriptionInactiveException implements Exception {
   String toString() => message;
 }
 
+class AppleSubscriptionVerificationResult {
+  final String? planId;
+  final String? status;
+  final DateTime? endDate;
+  final bool autoRenew;
+  final String? pendingPlanId;
+
+  const AppleSubscriptionVerificationResult({
+    required this.planId,
+    required this.status,
+    required this.endDate,
+    required this.autoRenew,
+    required this.pendingPlanId,
+  });
+
+  bool get isActive =>
+      (status == 'active' || status == 'trialing') &&
+      (endDate == null || endDate!.isAfter(DateTime.now()));
+}
+
 /// Sends StoreKit's signed transaction to the trusted backend for verification.
 /// Firestore entitlements are written by the backend only after Apple's JWS is
 /// verified; the client never grants premium access from a local callback.
@@ -21,7 +41,7 @@ class AppleSubscriptionService {
     'com.mlivecast.premium.yearly': 'premium_yearly',
   };
 
-  Future<void> verifyAndActivate(
+  Future<AppleSubscriptionVerificationResult> verifyAndActivate(
     String signedTransaction, {
     String? clientAttemptId,
   }) async {
@@ -78,6 +98,27 @@ class AppleSubscriptionService {
         // Keep the generic user-facing message if the response is not JSON.
       }
       throw StateError(message);
+    }
+
+    try {
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      final subscription = body['subscription'];
+      if (subscription is! Map<String, dynamic>) {
+        throw const FormatException('Missing subscription state');
+      }
+      final rawEndDate = subscription['endDate'];
+      return AppleSubscriptionVerificationResult(
+        planId: subscription['planId'] as String?,
+        status: subscription['status'] as String?,
+        endDate: rawEndDate is String ? DateTime.tryParse(rawEndDate) : null,
+        autoRenew: subscription['autoRenew'] == true,
+        pendingPlanId: subscription['pendingPlanId'] as String?,
+      );
+    } catch (_) {
+      throw StateError(
+        'The App Store verified the purchase, but the server did not return '
+        'the current subscription status. Tap Restore Purchases to refresh it.',
+      );
     }
   }
 }
